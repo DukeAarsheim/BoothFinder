@@ -3,12 +3,15 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ExternalLink } from "lucide-react";
 import Notice from "@/components/ui/Notice";
+import { EDIT_FIELDS } from "@/lib/discovery/editFields";
 import {
   OPPORTUNITY_STATUSES,
+  type EventType,
   type OpportunityStatus,
   type VendorOpportunityRow,
 } from "@/lib/types";
 import { EVENT_TYPE_LABELS, formatBoothFee, formatDateRange } from "@/lib/vendor/format";
+import EditOpportunityForm from "./EditOpportunityForm";
 
 type QueueData = {
   opportunities: VendorOpportunityRow[];
@@ -34,34 +37,10 @@ type QueueData = {
 
 const TOKEN_KEY = "boothfinder.discoveryToken";
 
-/** Fields shown in the facts table, in reading order. */
-const FIELD_LABELS: [field: string, label: string][] = [
-  ["name", "Event"],
-  ["organizer_name", "Organizer"],
-  ["venue", "Venue"],
-  ["city", "City"],
-  ["county", "County"],
-  ["start_date", "Starts"],
-  ["end_date", "Ends"],
-  ["schedule_notes", "Schedule"],
-  ["application_deadline", "Apply by"],
-  ["how_to_apply", "How to apply"],
-  ["booth_fee_min", "Booth fee (low)"],
-  ["booth_fee_max", "Booth fee (high)"],
-  ["fee_pct_of_sales", "% of sales"],
-  ["application_fee", "Application fee"],
-  ["electricity_fee", "Electricity fee"],
-  ["fee_notes", "Fee notes"],
-  ["fee_info_year", "Fees are for"],
-  ["booth_size", "Booth size"],
-  ["expected_attendance", "Attendance"],
-  ["attendance_source", "Attendance source"],
-  ["vendor_spots", "Vendor spots"],
-  ["similar_vendor_limit", "Vendor limits"],
-  ["notes", "Requirements"],
-];
+/** Fields shown in the facts table. The application link has its own place on the card. */
+const FACT_FIELDS = EDIT_FIELDS.filter(({ field }) => field !== "apply_url");
 const MONEY_FIELDS = new Set(["booth_fee_min", "booth_fee_max", "application_fee", "electricity_fee"]);
-const labelFor = (field: string) => FIELD_LABELS.find(([f]) => f === field)?.[1] ?? field;
+const labelFor = (field: string) => EDIT_FIELDS.find((f) => f.field === field)?.label ?? field;
 
 const button =
   "rounded-md px-3.5 py-2 text-sm font-semibold transition-colors disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400";
@@ -80,6 +59,7 @@ function display(field: string, value: unknown): string {
     if (field === "fee_pct_of_sales") return `${value}%`;
     return field === "fee_info_year" ? String(value) : value.toLocaleString("en-US");
   }
+  if (field === "event_type") return EVENT_TYPE_LABELS[value as EventType];
   return String(value);
 }
 
@@ -167,6 +147,23 @@ export default function ReviewQueue() {
           ? `Removed "${o.name}" from the vendor map.`
           : `Rejected "${o.name}".`;
     });
+
+  /** Throws when the save is refused; the form shows why, next to the fields. */
+  const saveEdit = async (o: VendorOpportunityRow, fields: Record<string, string>, version: string) => {
+    setBusy(`edit:${o.id}`);
+    setMessage(null);
+    try {
+      const { opportunity } = await call(`/api/discovery/opportunities/${o.id}`, {
+        method: "POST",
+        body: JSON.stringify({ action: "edit", fields, version }),
+      });
+      setData(
+        (d) => d && { ...d, opportunities: d.opportunities.map((x) => (x.id === o.id ? opportunity : x)) },
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const runNow = () =>
     act("run", async () => {
@@ -352,6 +349,8 @@ export default function ReviewQueue() {
                 busy={busy}
                 onApprove={() => review(o, "approve")}
                 onReject={() => review(o, "reject")}
+                onSave={(fields, version) => saveEdit(o, fields, version)}
+                onReload={load}
                 onRemove={() => {
                   if (window.confirm(`Remove "${o.name}" from the vendor map? This deletes the event.`)) {
                     void review(o, "remove");
@@ -417,14 +416,19 @@ function OpportunityCard({
   busy,
   onApprove,
   onReject,
+  onSave,
+  onReload,
   onRemove,
 }: {
   opportunity: VendorOpportunityRow;
   busy: string | null;
   onApprove: () => void;
   onReject: () => void;
+  onSave: (fields: Record<string, string>, version: string) => Promise<void>;
+  onReload: () => Promise<void>;
   onRemove: () => void;
 }) {
+  const [editing, setEditing] = useState(false);
   const e = o.extracted;
   const facts: Record<string, unknown> = { ...e, organizer_name: o.organizer_name };
   const fee = formatBoothFee({ booth_fee_min: e.booth_fee_min ?? null, booth_fee_max: e.booth_fee_max ?? null });
@@ -433,6 +437,9 @@ function OpportunityCard({
     formatDateRange(e.start_date ?? null, e.end_date ?? null),
     [e.city, e.county && `${e.county.replace(/\s+county$/i, "")} County`].filter(Boolean).join(", "),
   ].filter(Boolean);
+  const wasEdited = (field: string) => o.evidence[`edited:${field}`] != null;
+  // A left-out fact the reviewer has since filled in no longer needs checking.
+  const stillMissing = o.dropped_fields.filter((field) => !wasEdited(field));
 
   return (
     <article className="rounded-lg border border-neutral-800 bg-neutral-900/60 p-5">
@@ -462,101 +469,145 @@ function OpportunityCard({
         </span>
       </p>
 
-      <div className="mt-4 overflow-x-auto">
-        <table className="w-full text-left text-sm">
-          <thead className="text-xs text-neutral-500">
-            <tr>
-              <th scope="col" className="w-36 py-1 pr-4 font-medium">Fact</th>
-              <th scope="col" className="w-1/4 py-1 pr-4 font-medium">Value</th>
-              <th scope="col" className="py-1 font-medium">Where the source says it</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-neutral-800">
-            {FIELD_LABELS.filter(([field]) => facts[field] != null && facts[field] !== "").map(([field, label]) => {
-              const proof = o.evidence[field];
-              return (
-                <tr key={field} className="align-top">
-                  <th scope="row" className="py-2 pr-4 font-normal text-neutral-400">{label}</th>
-                  <td className="py-2 pr-4 font-medium">{display(field, facts[field])}</td>
-                  <td className="py-2 text-neutral-300">
-                    {proof ? (
-                      <>
-                        <q className="italic">{proof.quote}</q>{" "}
-                        <a href={proof.url} target="_blank" rel="noopener noreferrer" className={`${link} whitespace-nowrap text-xs`}>
-                          {proof.url === o.source_url ? "page" : /\.pdf($|\?)/i.test(proof.url) ? "PDF" : "linked page"}
-                        </a>
-                      </>
-                    ) : (
-                      <span className="text-amber-300">No source quote recorded. Check the page before approving.</span>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-
-      {e.apply_url && (
-        <p className="mt-3 text-sm">
-          <span className="text-neutral-400">Application link: </span>
-          <a href={e.apply_url} target="_blank" rel="noopener noreferrer" className={`${link} break-all`}>
-            {e.apply_url}
-          </a>
-        </p>
-      )}
-      {o.evidence.california && (
-        <p className="mt-3 text-sm text-neutral-300">
-          <span className="text-neutral-400">California: </span>
-          {o.evidence.california.quote}
-        </p>
-      )}
-      {o.dropped_fields.length > 0 && (
-        <div className="mt-3 text-sm text-amber-300">
-          <p>
-            Left out because the source text didn&apos;t back them up:{" "}
-            {o.dropped_fields.map(labelFor).join(", ")}. Check the source for these before approving.
-          </p>
-          <ul className="mt-1.5 space-y-1 text-neutral-300">
-            {o.dropped_fields
-              .filter((field) => o.evidence[`dropped:${field}`])
-              .map((field) => (
-                <li key={field}>
-                  <span className="font-medium text-amber-300">{labelFor(field)}: </span>
-                  {o.evidence[`dropped:${field}`].quote}
-                </li>
-              ))}
-          </ul>
-        </div>
-      )}
-      <p className="mt-3 text-xs text-neutral-500">
-        {o.latitude != null
-          ? `Map pin placed ${o.geo_precision === "venue" ? "at the venue" : o.geo_precision === "city" ? "at the city" : "roughly, in the middle of the county"}.`
-          : "No map position: it will be listed but not pinned unless its city is in the map's built-in table."}
-      </p>
-
-      {o.status === "pending" ? (
-        <div className="mt-4 flex gap-2">
-          <button type="button" className={primary} disabled={busy !== null} onClick={onApprove}>
-            {busy === `approve:${o.id}` ? "Approving…" : "Approve and add to map"}
-          </button>
-          <button type="button" className={secondary} disabled={busy !== null} onClick={onReject}>
-            {busy === `reject:${o.id}` ? "Rejecting…" : "Reject"}
-          </button>
-        </div>
+      {editing ? (
+        <EditOpportunityForm
+          opportunity={o}
+          disabled={busy !== null}
+          saving={busy === `edit:${o.id}`}
+          onSave={async (fields, version) => {
+            await onSave(fields, version);
+            setEditing(false);
+          }}
+          onCancel={() => {
+            setEditing(false);
+            void onReload();
+          }}
+        />
       ) : (
-        <div className="mt-4 flex flex-wrap items-center gap-3">
-          <p className="text-sm capitalize text-neutral-400">
-            {o.status}
-            {o.reviewed_at && ` on ${new Date(o.reviewed_at).toLocaleDateString()}`}
-          </p>
-          {o.status === "approved" && (
-            <button type="button" className={secondary} disabled={busy !== null} onClick={onRemove}>
-              {busy === `remove:${o.id}` ? "Removing…" : "Remove from map"}
-            </button>
+        <>
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="text-xs text-neutral-500">
+                <tr>
+                  <th scope="col" className="w-36 py-1 pr-4 font-medium">Fact</th>
+                  <th scope="col" className="w-1/4 py-1 pr-4 font-medium">Value</th>
+                  <th scope="col" className="py-1 font-medium">Where the source says it</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-800">
+                {FACT_FIELDS.filter(
+                  // The type is already in the summary line, so it only needs a row once corrected.
+                  ({ field }) =>
+                    wasEdited(field) || (field !== "event_type" && facts[field] != null && facts[field] !== ""),
+                ).map(({ field, label }) => {
+                  const proof = o.evidence[field];
+                  const blank = facts[field] == null || facts[field] === "";
+                  return (
+                    <tr key={field} className="align-top">
+                      <th scope="row" className="py-2 pr-4 font-normal text-neutral-400">{label}</th>
+                      <td className="py-2 pr-4 font-medium">
+                        {blank ? <span className="text-neutral-500">Cleared</span> : display(field, facts[field])}
+                      </td>
+                      <td className="py-2 text-neutral-300">
+                        {wasEdited(field) && <EditedNote original={o.evidence[`edited:${field}`].quote} />}
+                        {proof ? (
+                          <>
+                            <q className="italic">{proof.quote}</q>{" "}
+                            <a href={proof.url} target="_blank" rel="noopener noreferrer" className={`${link} whitespace-nowrap text-xs`}>
+                              {proof.url === o.source_url ? "page" : /\.pdf($|\?)/i.test(proof.url) ? "PDF" : "linked page"}
+                            </a>
+                          </>
+                        ) : wasEdited(field) ? null : (
+                          <span className="text-amber-300">No source quote recorded. Check the page before approving.</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {e.apply_url && (
+            <p className="mt-3 text-sm">
+              <span className="text-neutral-400">Application link: </span>
+              <a href={e.apply_url} target="_blank" rel="noopener noreferrer" className={`${link} break-all`}>
+                {e.apply_url}
+              </a>
+              {wasEdited("apply_url") && (
+                <>
+                  {" "}
+                  <EditedNote original={o.evidence["edited:apply_url"].quote} />
+                </>
+              )}
+            </p>
           )}
-        </div>
+          {o.evidence.california && (
+            <p className="mt-3 text-sm text-neutral-300">
+              <span className="text-neutral-400">California: </span>
+              {o.evidence.california.quote}
+            </p>
+          )}
+          {stillMissing.length > 0 && (
+            <div className="mt-3 text-sm text-amber-300">
+              <p>
+                Left out because the source text didn&apos;t back them up:{" "}
+                {stillMissing.map(labelFor).join(", ")}. Check the source for these before approving.
+              </p>
+              <ul className="mt-1.5 space-y-1 text-neutral-300">
+                {stillMissing
+                  .filter((field) => o.evidence[`dropped:${field}`])
+                  .map((field) => (
+                    <li key={field}>
+                      <span className="font-medium text-amber-300">{labelFor(field)}: </span>
+                      {o.evidence[`dropped:${field}`].quote}
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          )}
+          <p className="mt-3 text-xs text-neutral-500">
+            {o.latitude != null
+              ? `Map pin placed ${o.geo_precision === "venue" ? "at the venue" : o.geo_precision === "city" ? "at the city" : "roughly, in the middle of the county"}.`
+              : "No map position: it will be listed but not pinned unless its city is in the map's built-in table."}
+          </p>
+
+          {o.status === "pending" ? (
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button type="button" className={primary} disabled={busy !== null} onClick={onApprove}>
+                {busy === `approve:${o.id}` ? "Approving…" : "Approve and add to map"}
+              </button>
+              <button type="button" className={secondary} disabled={busy !== null} onClick={() => setEditing(true)}>
+                Edit details
+              </button>
+              <button type="button" className={secondary} disabled={busy !== null} onClick={onReject}>
+                {busy === `reject:${o.id}` ? "Rejecting…" : "Reject"}
+              </button>
+            </div>
+          ) : (
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <p className="text-sm capitalize text-neutral-400">
+                {o.status}
+                {o.reviewed_at && ` on ${new Date(o.reviewed_at).toLocaleDateString()}`}
+              </p>
+              {o.status === "approved" && (
+                <button type="button" className={secondary} disabled={busy !== null} onClick={onRemove}>
+                  {busy === `remove:${o.id}` ? "Removing…" : "Remove from map"}
+                </button>
+              )}
+            </div>
+          )}
+        </>
       )}
     </article>
+  );
+}
+
+/** Marks a value a reviewer typed, and what discovery had read before. */
+function EditedNote({ original }: { original: string }) {
+  return (
+    <span className="mr-2 text-emerald-300">
+      Edited by a reviewer ({original ? `was “${original}”` : "was blank"}).
+    </span>
   );
 }

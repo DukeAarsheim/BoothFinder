@@ -37,11 +37,15 @@ export async function approveOpportunity(id: string, note: string | null): Promi
       is_sample: false,
     }));
 
-  const won = await reviewOpportunity(id, { status: "approved", event_id: eventId, review_note: note });
+  const won = await reviewOpportunity(
+    id,
+    { status: "approved", event_id: eventId, review_note: note },
+    opportunity.updated_at,
+  );
   if (!won) {
-    // Someone else reviewed it between our read and write; don't leave a duplicate event.
+    // Someone else reviewed or edited it between our read and write; don't leave a wrong or duplicate event.
     if (!existing) await deleteEvent(eventId);
-    return { ok: false, error: "Someone else just reviewed this one.", status: 409 };
+    return { ok: false, error: "Someone else just changed this one. Check it, then try again.", status: 409 };
   }
   return { ok: true, eventId };
 }
