@@ -135,19 +135,57 @@ export async function getOpportunity(id: string): Promise<VendorOpportunityRow |
 /**
  * Marks a pending opportunity reviewed. The `status = pending` guard means two
  * reviewers clicking at once can't both win; returns false for the loser.
+ * With `version` (the row's `updated_at`), it also loses to an edit saved since.
  */
 export async function reviewOpportunity(
   id: string,
   patch: { status: "approved" | "rejected"; event_id?: string; review_note?: string | null },
+  version?: string,
 ): Promise<boolean> {
-  const { data, error } = await db()
+  let update = db()
     .from("vendor_opportunities")
     .update({ ...patch, reviewed_at: new Date().toISOString() })
     .eq("id", id)
-    .eq("status", "pending")
-    .select("id");
+    .eq("status", "pending");
+  if (version) update = update.eq("updated_at", version);
+  const { data, error } = await update.select("id");
   if (error) fail(error);
   return data.length === 1;
+}
+
+export type OpportunityEdit = Partial<
+  Pick<
+    VendorOpportunityRow,
+    | "name"
+    | "organizer_name"
+    | "extracted"
+    | "evidence"
+    | "has_pricing"
+    | "latitude"
+    | "longitude"
+    | "geo_precision"
+  >
+>;
+
+/**
+ * Saves corrections to a pending opportunity. Returns null when it was reviewed or
+ * edited since `version` (its `updated_at`), so a stale form can't overwrite it.
+ */
+export async function updatePendingOpportunity(
+  id: string,
+  version: string,
+  patch: OpportunityEdit,
+): Promise<VendorOpportunityRow | null> {
+  const { data, error } = await db()
+    .from("vendor_opportunities")
+    .update(patch)
+    .eq("id", id)
+    .eq("status", "pending")
+    .eq("updated_at", version)
+    .select("*")
+    .maybeSingle();
+  if (error) fail(error);
+  return data as VendorOpportunityRow | null;
 }
 
 export async function findEventBySourceUrl(sourceUrl: string): Promise<string | null> {
